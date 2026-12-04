@@ -1,24 +1,11 @@
 import argparse
 from enum import Enum, StrEnum
-from filelock import ContextErrorPolicy
-from numpy import average, block, test
-from pyparsing import nums
 import torch
 import random
+from makemore.nn import Layer, Linear, Tanh, BatchNorm
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
 from torch.overrides import TorchFunctionMode
-
-
-class ModelType(Enum):
-    BIGRAM = 0
-    NEURAL = 1
-
-
-class DataSet(StrEnum):
-    TRAINING = "training"
-    TEST = "test"
-    VALIDATION = "validation"
 
 
 class Model:
@@ -30,6 +17,8 @@ class Model:
 
 
 class Encoding:
+    N = 27
+
     def __init__(self, words: list[str]) -> None:
         chars = sorted(set("".join(words)))
         self.stoi = {s: i + 1 for i, s in enumerate(chars)}
@@ -40,7 +29,7 @@ class Encoding:
 
 class BigramModel(Model):
     def __init__(self, enc: Encoding, words: list[str]) -> None:
-        self.N = torch.zeros((27, 27), dtype=torch.int32)
+        self.N = torch.zeros((Encoding.N, Encoding.N), dtype=torch.int32)
         self.enc = enc
 
         for w in words:
@@ -190,32 +179,13 @@ class MLPModel(Model):
         Y = torch.tensor(Y)  # (N_ex)
         return X, Y
 
-    def evaluate_loss(
-        self, X: torch.Tensor, Y: torch.Tensor, mini_batch_size: int | None = 32
-    ) -> torch.Tensor:
-        # minibatch construction
-        if mini_batch_size:
-            ix = torch.randint(0, X.shape[0], (mini_batch_size,))
-        else:
-            ix = torch.arange(X.shape[0])
+    def evaluate_loss(self, X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
+        emb = self.C[X]
+        x = emb.view(emb.shape[0], -1)
+        for layer in self.layers:
+            x = layer(x)
 
-        # Embed X into N_DIM-space, and only grab the minibatch sample
-        emb = self.C[X[ix]]  # size (N_ex, Block_size, N_DIM)
-
-        # Forward pass, layer 1
-        # Must represent embedding as e.g. (32, 6), instead of (32, 3, 2)
-        # equivalent to calling torch.cat(torch.unbind(...)) on dimension 1
-        h = torch.tanh(emb.view(-1, emb.shape[1] * emb.shape[2]) @ self.W1 + self.b1)
-
-        # Forward pass, layer 2, computes loss
-        logits = h @ self.W2 + self.b2
-        # F.cross_entropy is equivalent to:
-        # counts = logits.exp()
-        # prob = counts / counts.sum(1, keepdim=True)
-        # loss = (
-        #     -(prob[torch.arange(32), Y]).log().mean()
-        # )  # average negative log-likelihood
-        return F.cross_entropy(logits, Y[ix])
+        return F.cross_entropy(x, Y)
 
     def __init__(
         self,
@@ -224,7 +194,7 @@ class MLPModel(Model):
         g: torch.Generator | None,
         block_size=3,
         emb_size=10,
-        hidden_layer_size=200,
+        n_hidden=200,
     ) -> None:
         self.enc = enc
         self.block_size = block_size
@@ -235,74 +205,82 @@ class MLPModel(Model):
         n1 = int(0.8 * len(words))
         n2 = int(0.9 * len(words))
 
-        Xtr, Ytr = self.build_dataset(words[:n1])
-        Xdev, Ydev = self.build_dataset(words[n1:n2])
-        Xte, Yte = self.build_dataset(words[n2:])
+        self.Xtr, self.Ytr = self.build_dataset(words[:n1])
+        self.Xdev, self.Ydev = self.build_dataset(words[n1:n2])
+        self.Xte, self.Yte = self.build_dataset(words[n2:])
 
         self.C = torch.randn(
-            (27, emb_size), generator=g
+            (Encoding.N, emb_size), generator=g
         )  # Embedding matrix: scales from 27 to emb_size dimensions
 
-        self.W1 = torch.randn(
-            (block_size * emb_size, hidden_layer_size), generator=g
-        )  # Weights
-        self.b1 = torch.randn(hidden_layer_size, generator=g)  # biases
-        self.W2 = torch.randn((hidden_layer_size, 27), generator=g)
-        self.b2 = torch.randn(27, generator=g)
-        parameters = [self.C, self.W1, self.b1, self.W2, self.b2]
+        # Note no bias on pre-BN layers, as this handled by BN
+        self.layers: list[Layer] = [
+            Linear(emb_size * block_size, n_hidden, bias=False, g=g),
+            BatchNorm(n_hidden, momentum=0.001),
+            Tanh(),
+            Linear(n_hidden, Encoding.N, g=g),
+        ]
 
-        for p in parameters:
+        with torch.no_grad():
+            assert isinstance(self.layers[-1], Linear)
+            self.layers[-1].weights *= 0.1
+            for layer in self.layers[:-1]:
+                if isinstance(layer, Linear):
+                    layer.weights *= 5 / 3
+
+        self.parameters = [self.C] + [p for l in self.layers for p in l.parameters()]
+
+        for p in self.parameters:
             p.requires_grad = True
 
-        print(f"Number of parameters: {sum(p.nelement() for p in parameters)}")
+        print(f"Number of parameters: {sum(p.nelement() for p in self.parameters)}")
 
-        N_TRAIN = 1000
-        for k in range(N_TRAIN):
-            # Forward pass
-            loss = self.evaluate_loss(Xtr, Ytr)
+    def train(self, n_train: int):
+        for l in self.layers:
+            l.training = True
 
-            # --- BACKPROPAGATION --- #
-            for p in parameters:
+        for k in range(n_train):
+            # --- Forward pass --- #
+
+            # minibatch construction
+            ix = torch.randint(0, self.Xtr.shape[0], (32,))
+            loss = self.evaluate_loss(self.Xtr[ix], self.Ytr[ix])
+
+            # --- Backprop --- #
+            for p in self.parameters:
                 p.grad = None
 
             loss.backward()
-            lr = 0.1 if k < N_TRAIN / 2 else 0.01
-            for p in parameters:
+            lr = 0.1 if k < n_train / 2 else 0.01
+            for p in self.parameters:
                 p.data += -lr * p.grad
 
             if k % 100 == 0:
                 print(f"Loss at step {k} = {loss.item()}")
 
-        training_loss = self.evaluate_loss(Xtr, Ytr, mini_batch_size=None)
+        for l in self.layers:
+            l.training = False
+
+        training_loss = self.evaluate_loss(self.Xtr, self.Ytr)
         print(f"Training set loss after training: {training_loss.item()}")
 
-        val_loss = self.evaluate_loss(Xdev, Ydev, mini_batch_size=None)
+        val_loss = self.evaluate_loss(self.Xdev, self.Ydev)
         print(f"Validation set loss after training: {val_loss.item()}")
 
-        test_loss = self.evaluate_loss(Xte, Yte, mini_batch_size=None)
+        test_loss = self.evaluate_loss(self.Xte, self.Yte)
         print(f"Test set loss after training: {test_loss.item()}")
-
-    def save(self, path: str) -> None:
-        torch.save(
-            {
-                "C": self.C,
-                "W1": self.W1,
-                "b1": self.b1,
-                "W2": self.W2,
-                "b2": self.b2,
-                "block_size": self.block_size,
-            },
-            path,
-        )
 
     def sample(self, g: torch.Generator | None) -> str:
         out = ""
         context = [0] * self.block_size
         while True:
-            emb = self.C[torch.tensor(context)]
-            h = torch.tanh(emb.view(1, -1) @ self.W1 + self.b1)
-            logits = h @ self.W2 + self.b2
-            probs = F.softmax(logits, dim=1)
+            emb = self.C[torch.tensor([context])]
+            x = emb.view(emb.shape[0], -1)
+
+            for layer in self.layers:
+                x = layer(x)
+
+            probs = F.softmax(x, dim=1)
             ix = int(
                 torch.multinomial(
                     probs, num_samples=1, replacement=True, generator=g
@@ -326,8 +304,8 @@ def viz_bigram_distribution(
 ):
     plt.figure(figsize=(24, 24))
     plt.imshow(N, cmap="Blues")
-    for i in range(27):
-        for j in range(27):
+    for i in range(Encoding.N):
+        for j in range(Encoding.N):
             chstr = itos[i] + itos[j]
             plt.text(j, i, chstr, fontsize=8, ha="center", va="bottom", color="gray")
             plt.text(
@@ -343,25 +321,21 @@ def viz_bigram_distribution(
     plt.show()
 
 
-def main(words: list[str]):
-    g = torch.Generator().manual_seed(2147483647)
-
-    encoding = Encoding(words)
-    # nn = NeuralNetModel(encoding, words)
-    mlp = MLPModel(encoding, words, g=g)
-
-    # Sampling from model
-    for i in range(5):
-        print(mlp.sample(g))
-
-
 if __name__ == "__main__":
     argp = argparse.ArgumentParser()
     argp.add_argument("--filename", required=False, type=str, default="names.txt")
     argp.add_argument("--type", required=False, type=str, default="neural")
+    argp.add_argument("--k", required=False, type=int, default=0)
 
     args = argp.parse_args()
 
-    names = read_names(args.filename)
+    words = read_names(args.filename)
 
-    main(names)
+    g = torch.Generator().manual_seed(2147483647)
+
+    encoding = Encoding(words)
+    mlp = MLPModel(encoding, words, g=g)
+    mlp.train(args.k)
+
+    for i in range(10):
+        print(mlp.sample(g))
